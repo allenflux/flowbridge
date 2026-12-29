@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -29,7 +28,7 @@ func TestParseAnimeVideoRequestCapturesOnlyActualHeaders(t *testing.T) {
 			request.Header.Set("SECRETKEY", "legacy-secret")
 			request.Header["X-Future-Auth"] = []string{"first", "second"}
 			request.Header.Set("Connection", "X-Private-Hop")
-			request.Header.Set("X-Private-Hop", "must-drop")
+			request.Header.Set("X-Private-Hop", "keep-me")
 			before := request.Header.Clone()
 
 			parsed, err := parseAnimeVideoRequest(request)
@@ -39,9 +38,8 @@ func TestParseAnimeVideoRequestCapturesOnlyActualHeaders(t *testing.T) {
 			if parsed.APIKey != "body-key" {
 				t.Errorf("APIKey = %q, want body-key", parsed.APIKey)
 			}
-			want := filterBackendHeaders(before)
-			if !reflect.DeepEqual(parsed.BackendHeaders, want) {
-				t.Fatalf("captured headers = %#v, want %#v", parsed.BackendHeaders, want)
+			if !reflect.DeepEqual(parsed.BackendHeaders, before) {
+				t.Fatalf("captured headers = %#v, want %#v", parsed.BackendHeaders, before)
 			}
 			if parsed.BackendHeaders.Get("X-Injected") != "" || parsed.BackendHeaders.Get("Authorization") != "Bearer actual-token" {
 				t.Fatalf("body injected backend headers: %#v", parsed.BackendHeaders)
@@ -61,125 +59,97 @@ func TestParseAnimeVideoRequestCapturesOnlyActualHeaders(t *testing.T) {
 	}
 }
 
-func TestFilterBackendHeadersDropsTransportAndRewrittenBodyMetadata(t *testing.T) {
-	blocked := []string{
-		"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
-		"TE", "Trailer", "Transfer-Encoding", "Upgrade", "Host", "Content-Type", "Content-Length",
-		"Content-Encoding", "Accept-Encoding", "Accept", "User-Agent", "Content-MD5", "Content-Range", "Digest", "Expect",
-		"Notify_URL", "Notify-URL",
-	}
+func TestApplyBackendHeadersPreservesEveryHeader(t *testing.T) {
 	headers := http.Header{
 		"Authorization": {"Bearer token"},
 		"Cookie":        {"session=one", "other=two"},
-		"X-Future-Auth": {"one", "two"},
+		"Connection":    {"X-Private-Hop, X-Second-Hop", "X-Third-Hop"},
+		"Accept":        {""},
+		"Apikey":        {"header-key", "another-key"},
+		"X-Api-Key":     {"alternate-key"},
 	}
-	headers.Set("X-SECRET-KEY", "secret")
-	headers.Set("SECRETKEY", "")
-	for _, name := range blocked {
-		// Header maps may contain noncanonical names, including after JSON recovery.
-		headers[strings.ToLower(name)] = []string{"must-drop"}
+	for _, name := range []string{
+		"X-Private-Hop", "X-Second-Hop", "X-Third-Hop", "X-SECRET-KEY", "SECRETKEY",
+		"Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
+		"TE", "Trailer", "Transfer-Encoding", "Upgrade", "Host", "Content-Type", "Content-Length",
+		"Content-Encoding", "Accept-Encoding", "User-Agent", "Content-MD5", "Content-Range", "Digest", "Expect",
+		"Notify_URL", "Notify-URL",
+	} {
+		headers.Set(name, "value-"+name)
 	}
-	headers["cOnNeCtIoN"] = []string{" X-Private-Hop, x-second-hop ", "X-Third-Hop"}
-	headers["X-Private-Hop"] = []string{"must-drop"}
-	headers["X-SECOND-HOP"] = []string{"must-drop"}
-	headers["x-third-hop"] = []string{"must-drop"}
 	before := headers.Clone()
-	filtered := filterBackendHeaders(headers)
-	for _, name := range append(blocked, "X-Private-Hop", "X-Second-Hop", "X-Third-Hop") {
-		for actual := range filtered {
-			if strings.EqualFold(actual, name) {
-				t.Errorf("forwarded excluded header %q", actual)
-			}
-		}
+	request := httptest.NewRequest(http.MethodPost, "/", nil)
+	applyBackendHeaders(request, "body-key", headers)
+	if !reflect.DeepEqual(request.Header, before) {
+		t.Fatalf("outgoing headers = %#v, want %#v", request.Header, before)
 	}
-	for _, name := range []string{"Authorization", "Cookie", "X-Future-Auth", "X-SECRET-KEY", "SECRETKEY"} {
-		if !reflect.DeepEqual(filtered.Values(name), headers.Values(name)) {
-			t.Errorf("%s values = %#v, want %#v", name, filtered.Values(name), headers.Values(name))
-		}
-	}
+	request.Header["Cookie"][0] = "changed"
 	if !reflect.DeepEqual(headers, before) {
-		t.Fatal("filter modified original headers")
-	}
-	filtered["X-Future-Auth"][0] = "modified"
-	if headers.Get("X-Future-Auth") != "one" {
-		t.Fatal("filter result shares original value slices")
-	}
-	if got := filterBackendHeaders(nil); len(got) != 0 {
-		t.Fatalf("filterBackendHeaders(nil) = %#v", got)
+		t.Fatal("outgoing request modified saved headers")
 	}
 }
 
-func TestBackendClientForwardsHeadersWithOwnedDefaultsAndAPIKeyPrecedence(t *testing.T) {
-	for _, apiKey := range []string{" body-key ", ""} {
-		for _, method := range []string{http.MethodPost, http.MethodGet} {
-			t.Run(method+"/"+apiKey, func(t *testing.T) {
-				cfg := defaultConfig()
-				cfg.BackendBaseURL = "http://backend.example"
-				backend := NewBackendClient(cfg)
-				headers := http.Header{}
-				headers.Set("Authorization", "Bearer token")
+func TestBackendClientForwardsHeadersAndEncodesStepBody(t *testing.T) {
+	const source = "https://example.com/a.jpg?one=1&two=2"
+	for _, contentType := range []string{"", "application/json; charset=utf-8", "multipart/form-data; boundary=original-boundary"} {
+		t.Run(contentType, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.BackendBaseURL = "http://backend.example"
+			backend := NewBackendClient(cfg)
+			headers := http.Header{}
+			if contentType != "" {
+				headers.Set("Content-Type", contentType)
+				headers.Set("Accept", "text/html")
 				headers.Set("Apikey", "header-key")
 				headers.Set("X-API-KEY", "alternate-key")
-				headers.Set("X-SECRET-KEY", "secret")
-				headers.Set("SECRETKEY", "legacy-secret")
-				headers["X-Future-Auth"] = []string{"one", "two"}
-				headers.Set("Accept", "text/html")
-				headers.Set("Content-Type", "application/json")
-				headers.Set("Content-Length", "999")
-				headers.Set("Content-Encoding", "gzip")
 				headers.Set("User-Agent", "incoming-agent")
-				headers.Set("Connection", "X-Hop-Auth")
-				headers.Set("X-Hop-Auth", "must-drop")
-				before := headers.Clone()
-				calls := 0
-				backend.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
-					calls++
-					if request.Header.Get("Accept") != "application/json" || request.Header.Get("User-Agent") != "curl/8.7.1" {
-						t.Errorf("backend defaults were overridden: %#v", request.Header)
+			}
+			headers.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+			headers["X-Future-Auth"] = []string{"one", "two"}
+			before := headers.Clone()
+			compressed := encodeBackendTestBody(t, "gzip", []byte(`{"task_id":"backend-task","status":2}`))
+			backend.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				for name, values := range before {
+					if !reflect.DeepEqual(request.Header.Values(name), values) {
+						t.Errorf("%s = %#v, want %#v", name, request.Header.Values(name), values)
 					}
-					for _, name := range []string{"Authorization", "X-SECRET-KEY", "SECRETKEY", "X-Future-Auth"} {
-						if !reflect.DeepEqual(request.Header.Values(name), headers.Values(name)) {
-							t.Errorf("%s = %#v, want %#v", name, request.Header.Values(name), headers.Values(name))
-						}
-					}
-					wantKey, wantAlternate := "header-key", "alternate-key"
-					if strings.TrimSpace(apiKey) != "" {
-						wantKey, wantAlternate = "body-key", "body-key"
-					}
-					if request.Header.Get("Apikey") != wantKey || request.Header.Get("X-API-KEY") != wantAlternate {
-						t.Errorf("API key aliases = %q, %q", request.Header.Get("Apikey"), request.Header.Get("X-API-KEY"))
-					}
-					for _, name := range []string{"Content-Length", "Content-Encoding", "Connection", "X-Hop-Auth"} {
-						if request.Header.Get(name) != "" {
-							t.Errorf("forwarded %s = %q", name, request.Header.Get(name))
-						}
-					}
-					if method == http.MethodPost {
-						if request.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
-							t.Errorf("POST Content-Type = %q", request.Header.Get("Content-Type"))
-						}
-						if err := request.ParseForm(); err != nil || request.PostForm.Get("source_path") != "source.jpg" {
-							t.Errorf("backend POST form = %#v, error = %v", request.PostForm, err)
-						}
-					} else if request.URL.Query().Get("task_id") != "backend-task" || request.URL.Query().Get("apikey") != strings.TrimSpace(apiKey) {
-						t.Errorf("backend query = %s", request.URL.RawQuery)
-					}
-					return testJSONResponse(request, http.StatusOK, `{"task_id":"backend-task","status":2}`), nil
-				})
-				var err error
-				if method == http.MethodPost {
-					_, _, err = backend.PostForm(context.Background(), "/submit", map[string]string{"source_path": "source.jpg"}, apiKey, headers)
-				} else {
-					_, _, err = backend.GetTask(context.Background(), "backend-task", apiKey, headers)
 				}
-				if err != nil || calls != 1 {
-					t.Fatalf("backend call error = %v, calls = %d", err, calls)
+				if contentType == "" && (request.Header.Get("Accept") != "application/json" || request.Header.Get("User-Agent") != "curl/8.7.1" ||
+					request.Header.Get("Apikey") != "body-key" || request.Header.Get("X-API-KEY") != "body-key") {
+					t.Errorf("missing backend defaults: %#v", request.Header)
 				}
-				if !reflect.DeepEqual(headers, before) {
-					t.Fatal("backend client modified saved headers")
+				if request.Method == http.MethodPost {
+					var got string
+					switch {
+					case strings.HasPrefix(contentType, "application/json"):
+						var body map[string]string
+						if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+							t.Error(err)
+						}
+						got = body["source_path"]
+					default:
+						got = request.PostFormValue("source_path")
+					}
+					if got != source {
+						t.Errorf("backend POST source_path = %q, want %q", got, source)
+					}
+				} else if request.URL.Query().Get("task_id") != "backend-task" || request.URL.Query().Get("apikey") != "body-key" {
+					t.Errorf("backend query = %s", request.URL.RawQuery)
 				}
+				response := testJSONResponse(request, http.StatusOK, string(compressed))
+				response.Header.Set("Content-Encoding", "gzip")
+				return response, nil
 			})
-		}
+			if _, resp, err := backend.PostForm(t.Context(), "/submit", map[string]string{"source_path": source}, " body-key ", headers); err != nil || backendTaskID(resp) != "backend-task" {
+				t.Fatalf("backend submission = %#v, error = %v", resp, err)
+			}
+			if _, resp, err := backend.GetTask(t.Context(), "backend-task", " body-key ", headers); err != nil || backendStatus(resp) != StatusSuccess {
+				t.Fatalf("backend query = %#v, error = %v", resp, err)
+			}
+			if !reflect.DeepEqual(headers, before) {
+				t.Fatal("backend client modified saved headers")
+			}
+		})
 	}
 }
 
@@ -254,25 +224,35 @@ func TestWorkerRetryAndSubmissionVisibilityRetainHeaders(t *testing.T) {
 		if request.Header.Get("Apikey") != req.APIKey || request.Header.Get("X-API-KEY") != req.APIKey {
 			t.Errorf("request %d lost API key aliases: %#v", len(methods), request.Header)
 		}
+		if request.Header.Get("X-Failed") != "" {
+			t.Errorf("request %d inherited a failed response header", len(methods))
+		}
 		switch len(methods) {
 		case 1:
-			return testJSONResponse(request, http.StatusServiceUnavailable, `{"error":"unavailable"}`), nil
+			resp := testJSONResponse(request, http.StatusServiceUnavailable, `{"error":"unavailable"}`)
+			resp.Header.Set("X-Failed", "ignore")
+			return resp, nil
 		case 2, 3:
 			if request.URL.Query().Get("task_id") != "retry-headers_image" {
 				t.Errorf("visibility query task_id = %q", request.URL.Query().Get("task_id"))
 			}
 			return testJSONResponse(request, http.StatusNotFound, `{"error":"not found"}`), nil
 		default:
-			return testJSONResponse(request, http.StatusOK, `{"task_id":"backend-task"}`), nil
+			resp := testJSONResponse(request, http.StatusOK, `{"task_id":"backend-task"}`)
+			resp.Header.Set("X-Accepted", "retry")
+			return resp, nil
 		}
 	})
 	worker := NewWorker(store, backend, cfg)
 	worker.submissionRecoveryWindow = time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_, result, err := worker.postBackendForm(ctx, task.ID, 1, "/submit", map[string]string{"task_id": "retry-headers_image"}, req.APIKey, req.BackendHeaders)
+	response, result, err := worker.postBackendForm(ctx, task.ID, 1, "/submit", map[string]string{"task_id": "retry-headers_image"}, req.APIKey, req.BackendHeaders)
 	if err != nil || backendTaskID(result) != "backend-task" {
 		t.Fatalf("postBackendForm result = %#v, error = %v", result, err)
+	}
+	if response.headers.Get("X-Accepted") != "retry" || response.headers.Get("X-Failed") != "" {
+		t.Fatalf("incorrect headers after retry: %v", response.headers)
 	}
 	if want := []string{http.MethodPost, http.MethodGet, http.MethodGet, http.MethodPost}; !reflect.DeepEqual(methods, want) {
 		t.Fatalf("backend methods = %#v, want %#v", methods, want)
@@ -280,7 +260,7 @@ func TestWorkerRetryAndSubmissionVisibilityRetainHeaders(t *testing.T) {
 }
 
 func TestWorkerUsesPersistedHeadersForSubmissionsAndRecoveredPolling(t *testing.T) {
-	for _, recovery := range []string{"fresh", "running-without-backend-id", "running-with-backend-id"} {
+	for _, recovery := range []string{"fresh", "running-without-backend-id", "running-with-backend-id", "image-complete", "legacy-schema"} {
 		t.Run(recovery, func(t *testing.T) {
 			cfg := defaultConfig()
 			cfg.BackendBaseURL = "http://backend.example"
@@ -305,13 +285,33 @@ func TestWorkerUsesPersistedHeadersForSubmissionsAndRecoveredPolling(t *testing.
 			if err != nil {
 				t.Fatalf("CreateAnimeVideoTask: %v", err)
 			}
-			if recovery != "fresh" {
+			accepted := http.Header{"X-Image-Accepted": {"one", "two"}}
+			if recovery == "legacy-schema" {
+				if _, err := store.db.Exec("ALTER TABLE workflow_steps DROP COLUMN response_headers"); err != nil {
+					t.Fatalf("prepare old workflow schema: %v", err)
+				}
+			} else if recovery != "fresh" {
 				if err := store.UpdateStepStart(context.Background(), task.ID, 1, json.RawMessage(`{}`)); err != nil {
 					t.Fatalf("UpdateStepStart: %v", err)
 				}
-				if recovery == "running-with-backend-id" {
-					if err := store.UpdateStepAccepted(context.Background(), task.ID, 1, "image-task", json.RawMessage(`{"task_id":"image-task"}`)); err != nil {
+				if recovery == "running-with-backend-id" || recovery == "image-complete" {
+					if err := store.UpdateStepAccepted(context.Background(), task.ID, 1, "image-task", json.RawMessage(`{"task_id":"image-task"}`), accepted); err != nil {
 						t.Fatalf("UpdateStepAccepted: %v", err)
+					}
+				}
+				if recovery == "image-complete" {
+					backend := NewBackendClient(cfg)
+					backend.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+						if request.Method != http.MethodGet || request.URL.Query().Get("task_id") != "image-task" {
+							t.Errorf("unexpected request before restart: %s %s", request.Method, request.URL)
+						}
+						resp := testJSONResponse(request, http.StatusOK, `{"status":2,"out_data":["https://cdn.example/intermediate.jpg"]}`)
+						resp.Header.Set("X-Image-Result", "done")
+						return resp, nil
+					})
+					worker := NewWorker(store, backend, cfg)
+					if _, _, err := worker.ensureAnimeImage(t.Context(), task, req, defaultBackendWorkflowSpec); err != nil {
+						t.Fatalf("complete image before restart: %v", err)
 					}
 				}
 			}
@@ -334,32 +334,50 @@ func TestWorkerUsesPersistedHeadersForSubmissionsAndRecoveredPolling(t *testing.
 				if request.Header.Get("Apikey") != req.APIKey || request.Header.Get("X-API-KEY") != req.APIKey {
 					t.Errorf("missing API key on %s %s", request.Method, request.URL)
 				}
+				if request.URL.Path == backendUndressAnimeVideoPath || request.URL.Query().Get("task_id") == "video-task" {
+					if got := request.Header.Values("X-Image-Accepted"); !reflect.DeepEqual(got, accepted.Values("X-Image-Accepted")) {
+						t.Errorf("missing accepted headers on %s %s: %q", request.Method, request.URL, got)
+					}
+					if request.Header.Get("X-Image-Result") != "done" {
+						t.Errorf("missing result headers on %s %s", request.Method, request.URL)
+					}
+				}
 				if request.Method == http.MethodPost {
 					posts++
-					backendID := "video-task"
 					if request.URL.Path == backendUndressAnimeImagePath {
-						backendID = "image-task"
+						resp := testJSONResponse(request, http.StatusOK, `{"task_id":"image-task"}`)
+						resp.Header = accepted.Clone()
+						return resp, nil
 					}
-					return testJSONResponse(request, http.StatusOK, fmt.Sprintf(`{"task_id":%q}`, backendID)), nil
+					return testJSONResponse(request, http.StatusOK, `{"task_id":"video-task"}`), nil
 				}
 				polls++
 				backendID := request.URL.Query().Get("task_id")
-				url := "https://cdn.example/final.mp4"
-				if backendID == "image-task" || strings.HasSuffix(backendID, "_image") {
-					url = "https://cdn.example/intermediate.jpg"
+				if strings.HasSuffix(backendID, "_image") {
+					resp := testJSONResponse(request, http.StatusOK, `{"task_id":"image-task","status":2}`)
+					resp.Header = accepted.Clone()
+					return resp, nil
 				}
-				return testJSONResponse(request, http.StatusOK, fmt.Sprintf(`{"task_id":%q,"status":2,"out_data":[%q]}`, backendID, url)), nil
+				if backendID == "image-task" {
+					resp := testJSONResponse(request, http.StatusOK, `{"status":2,"out_data":["https://cdn.example/intermediate.jpg"]}`)
+					resp.Header.Set("X-Image-Result", "done")
+					return resp, nil
+				}
+				return testJSONResponse(request, http.StatusOK, `{"status":2,"out_data":["https://cdn.example/final.mp4"]}`), nil
 			})
 			worker := NewWorker(store, backend, cfg)
 			if err := worker.runTask(context.Background(), task.ID); err != nil {
 				t.Fatalf("runTask: %v", err)
 			}
 			wantPosts, wantPolls := 2, 2
-			if recovery != "fresh" {
+			if recovery != "fresh" && recovery != "legacy-schema" {
 				wantPosts = 1
 			}
 			if recovery == "running-without-backend-id" {
 				wantPolls = 3
+			}
+			if recovery == "image-complete" {
+				wantPolls = 1
 			}
 			if posts != wantPosts || polls != wantPolls {
 				t.Fatalf("POSTs = %d, polls = %d; want %d, %d", posts, polls, wantPosts, wantPolls)
@@ -386,14 +404,19 @@ func TestWorkerDeadlineFinalCheckRetainsHeaders(t *testing.T) {
 		if requests == 1 {
 			return testJSONResponse(request, http.StatusOK, `{"task_id":"backend-task","status":1}`), nil
 		}
-		return testJSONResponse(request, http.StatusOK, `{"task_id":"backend-task","status":2}`), nil
+		response := testJSONResponse(request, http.StatusOK, `{"task_id":"backend-task","status":2}`)
+		response.Header.Set("X-Deadline-Result", "final")
+		return response, nil
 	})
 	worker := NewWorker(nil, backend, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
-	_, _, err := worker.waitBackendTask(ctx, 0, 1, "backend-task", "api-key", http.Header{"X-Secret-Key": {"secret"}, "X-Future-Auth": {"future"}})
+	response, _, err := worker.waitBackendTask(ctx, 0, 1, "backend-task", "api-key", http.Header{"X-Secret-Key": {"secret"}, "X-Future-Auth": {"future"}})
 	if err != nil || requests != 2 {
 		t.Fatalf("waitBackendTask final check error = %v, requests = %d", err, requests)
+	}
+	if response.headers.Get("X-Deadline-Result") != "final" {
+		t.Error("missing response header from final check")
 	}
 }
 

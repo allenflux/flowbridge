@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -101,6 +102,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			backend_task_id TEXT NOT NULL DEFAULT '',
 			request_payload TEXT,
 			response_payload TEXT,
+			response_headers TEXT,
 			result_payload TEXT,
 			error_message TEXT NOT NULL DEFAULT '',
 			started_at DATETIME,
@@ -137,13 +139,19 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	hasDeadlineAnchor, err := s.workflowTaskColumnExists(ctx, "deadline_anchor")
-	if err != nil {
-		return err
-	}
-	if !hasDeadlineAnchor {
-		if _, err := s.db.ExecContext(ctx, `ALTER TABLE workflow_tasks ADD COLUMN deadline_anchor DATETIME`); err != nil {
+	for _, column := range []struct{ table, name, migration string }{
+		{"workflow_tasks", "deadline_anchor", `ALTER TABLE workflow_tasks ADD COLUMN deadline_anchor DATETIME`},
+		{"workflow_steps", "response_headers", `ALTER TABLE workflow_steps ADD COLUMN response_headers TEXT`},
+	} {
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)`,
+			column.table, column.name).Scan(&exists); err != nil {
 			return err
+		}
+		if !exists {
+			if _, err := s.db.ExecContext(ctx, column.migration); err != nil {
+				return err
+			}
 		}
 	}
 	// Existing runnable tasks receive a fresh, persisted timeout window on the
@@ -154,27 +162,6 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	return nil
-}
-
-func (s *Store) workflowTaskColumnExists(ctx context.Context, target string) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(workflow_tasks)`)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var columnID int
-		var name, columnType string
-		var notNull, primaryKey int
-		var defaultValue sql.NullString
-		if err := rows.Scan(&columnID, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
-			return false, err
-		}
-		if name == target {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
 }
 
 func (s *Store) CreateAnimeVideoTask(ctx context.Context, taskID string, req AnimeVideoRequest, raw json.RawMessage) (*WorkflowTask, error) {
@@ -677,12 +664,22 @@ func (s *Store) UpdateStepStart(ctx context.Context, taskID int64, index int, re
 	return err
 }
 
-func (s *Store) UpdateStepAccepted(ctx context.Context, taskID int64, index int, backendTaskID string, response json.RawMessage) error {
+// Only the first step has a downstream consumer. Keep these headers private
+// and commit them atomically with the corresponding workflow checkpoint.
+func stepResponseHeaders(index int, headers http.Header) any {
+	if index != 1 || len(headers) == 0 {
+		return nil
+	}
+	raw, _ := json.Marshal(headers)
+	return string(raw)
+}
+
+func (s *Store) UpdateStepAccepted(ctx context.Context, taskID int64, index int, backendTaskID string, response json.RawMessage, headers http.Header) error {
 	now := time.Now().UTC()
 	_, err := s.db.ExecContext(ctx, `UPDATE workflow_steps
-		SET status = ?, backend_task_id = ?, response_payload = ?, updated_at = ?
+		SET status = ?, backend_task_id = ?, response_payload = ?, response_headers = ?, updated_at = ?
 		WHERE workflow_task_id = ? AND step_index = ?`,
-		StatusRunning, backendTaskID, string(response), now, taskID, index)
+		StatusRunning, backendTaskID, string(response), stepResponseHeaders(index, headers), now, taskID, index)
 	return err
 }
 
@@ -695,12 +692,12 @@ func (s *Store) UpdateStepPollError(ctx context.Context, taskID int64, index int
 	return err
 }
 
-func (s *Store) MarkStepSuccess(ctx context.Context, taskID int64, index int, result json.RawMessage) error {
+func (s *Store) MarkStepSuccess(ctx context.Context, taskID int64, index int, result json.RawMessage, headers http.Header) error {
 	now := time.Now().UTC()
 	_, err := s.db.ExecContext(ctx, `UPDATE workflow_steps
-		SET status = ?, result_payload = ?, error_message = '', updated_at = ?, finished_at = ?
+		SET status = ?, result_payload = ?, response_headers = ?, error_message = '', updated_at = ?, finished_at = ?
 		WHERE workflow_task_id = ? AND step_index = ?`,
-		StatusSuccess, string(result), now, now, taskID, index)
+		StatusSuccess, string(result), stepResponseHeaders(index, headers), now, now, taskID, index)
 	return err
 }
 
@@ -715,15 +712,15 @@ func (s *Store) MarkStepFailed(ctx context.Context, taskID int64, index int, mes
 
 func (s *Store) GetStep(ctx context.Context, taskID int64, index int) (*WorkflowStepRecord, error) {
 	var step WorkflowStepRecord
-	var requestPayload, responsePayload, resultPayload string
+	var requestPayload, responsePayload, resultPayload, responseHeaders string
 	var startedAt, finishedAt sql.NullTime
 	err := s.db.QueryRowContext(ctx, `SELECT id, workflow_task_id, step_index, step_name, status,
 		backend_task_id, COALESCE(request_payload, ''), COALESCE(response_payload, ''), COALESCE(result_payload, ''),
-		error_message, started_at, finished_at, created_at, updated_at
+		error_message, started_at, finished_at, created_at, updated_at, COALESCE(response_headers, '')
 		FROM workflow_steps WHERE workflow_task_id = ? AND step_index = ?`, taskID, index).Scan(
 		&step.ID, &step.WorkflowTaskID, &step.StepIndex, &step.StepName, &step.Status,
 		&step.BackendTaskID, &requestPayload, &responsePayload, &resultPayload, &step.ErrorMessage,
-		&startedAt, &finishedAt, &step.CreatedAt, &step.UpdatedAt,
+		&startedAt, &finishedAt, &step.CreatedAt, &step.UpdatedAt, &responseHeaders,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -736,6 +733,11 @@ func (s *Store) GetStep(ctx context.Context, taskID int64, index int) (*Workflow
 	}
 	if responsePayload != "" {
 		step.ResponsePayload = json.RawMessage(responsePayload)
+	}
+	if responseHeaders != "" {
+		if err := json.Unmarshal([]byte(responseHeaders), &step.responseHeaders); err != nil {
+			return nil, fmt.Errorf("decode step %d response headers: %w", index, err)
+		}
 	}
 	if resultPayload != "" {
 		step.ResultPayload = json.RawMessage(resultPayload)

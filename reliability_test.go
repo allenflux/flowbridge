@@ -202,13 +202,13 @@ func TestRecoverableStepPersistenceErrorsKeepTaskRunnable(t *testing.T) {
 		{
 			name: "accepted backend task",
 			operation: func(worker *Worker, taskID int64) error {
-				return worker.updateStepAccepted(taskID, 1, "backend-id", json.RawMessage(`{"status":0}`))
+				return worker.updateStepAccepted(taskID, 1, "backend-id", backendResponse{body: json.RawMessage(`{"status":0}`)})
 			},
 		},
 		{
 			name: "successful backend task",
 			operation: func(worker *Worker, taskID int64) error {
-				return worker.markStepSuccess(taskID, 1, json.RawMessage(`{"status":2}`))
+				return worker.markStepSuccess(taskID, 1, backendResponse{body: json.RawMessage(`{"status":2}`)})
 			},
 		},
 	} {
@@ -612,7 +612,7 @@ func BenchmarkTaskStatusLookup(b *testing.B) {
 		b.Fatalf("CreateAnimeVideoTask: %v", err)
 	}
 	largePayload := json.RawMessage(`{"blob":"` + strings.Repeat("x", 1<<20) + `"}`)
-	if err := store.MarkStepSuccess(context.Background(), task.ID, 1, largePayload); err != nil {
+	if err := store.MarkStepSuccess(context.Background(), task.ID, 1, largePayload, nil); err != nil {
 		b.Fatalf("MarkStepSuccess: %v", err)
 	}
 

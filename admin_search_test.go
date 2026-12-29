@@ -48,7 +48,7 @@ func (fixture *adminSearchFixture) createTask(t *testing.T, workflowTaskID, back
 	if backendTaskID == "" {
 		return task
 	}
-	if err := fixture.store.UpdateStepAccepted(context.Background(), task.ID, 1, backendTaskID, json.RawMessage(`{"status":0}`)); err != nil {
+	if err := fixture.store.UpdateStepAccepted(context.Background(), task.ID, 1, backendTaskID, json.RawMessage(`{"status":0}`), nil); err != nil {
 		t.Fatalf("UpdateStepAccepted(%q): %v", backendTaskID, err)
 	}
 	return task
@@ -93,7 +93,7 @@ func TestAdminSearchRedirectsExactBackendUUID(t *testing.T) {
 	fixture := newAdminSearchFixture(t)
 	task := fixture.createTask(t, "bridge_backend_uuid_owner", "backend-internal-id")
 	if err := fixture.store.UpdateStepAccepted(context.Background(), task.ID, 1, "backend-internal-id",
-		json.RawMessage(`{"uuid":"9d3fc0de-8ffa-49e9-b479-756c1c154c00"}`)); err != nil {
+		json.RawMessage(`{"uuid":"9d3fc0de-8ffa-49e9-b479-756c1c154c00"}`), nil); err != nil {
 		t.Fatalf("UpdateStepAccepted backend UUID: %v", err)
 	}
 
@@ -136,12 +136,12 @@ func TestAdminSearchFiltersByPartialBackendUUID(t *testing.T) {
 	fixture := newAdminSearchFixture(t)
 	matchingTask := fixture.createTask(t, "bridge_uuid_match", "backend-uuid-match")
 	if err := fixture.store.UpdateStepAccepted(context.Background(), matchingTask.ID, 1, "backend-uuid-match",
-		json.RawMessage(`{"uuid":"9d3fc0de-8ffa-49e9-b479-756c1c154c00"}`)); err != nil {
+		json.RawMessage(`{"uuid":"9d3fc0de-8ffa-49e9-b479-756c1c154c00"}`), nil); err != nil {
 		t.Fatalf("UpdateStepAccepted matching backend UUID: %v", err)
 	}
 	unrelatedTask := fixture.createTask(t, "bridge_uuid_unrelated", "backend-uuid-unrelated")
 	if err := fixture.store.UpdateStepAccepted(context.Background(), unrelatedTask.ID, 1, "backend-uuid-unrelated",
-		json.RawMessage(`{"uuid":"different-backend-uuid"}`)); err != nil {
+		json.RawMessage(`{"uuid":"different-backend-uuid"}`), nil); err != nil {
 		t.Fatalf("UpdateStepAccepted unrelated backend UUID: %v", err)
 	}
 

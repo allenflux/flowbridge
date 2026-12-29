@@ -242,7 +242,7 @@ func (w *Worker) runTask(parent context.Context, id int64) error {
 		return err
 	}
 
-	imageURL, err := w.ensureAnimeImage(ctx, task, req, spec)
+	imageURL, imageHeaders, err := w.ensureAnimeImage(ctx, task, req, spec)
 	if err != nil {
 		w.handleTaskError(parent, ctx, id, err)
 		return err
@@ -250,6 +250,7 @@ func (w *Worker) runTask(parent context.Context, id int64) error {
 	if err := w.store.MarkTaskRunning(ctx, id, StepAnimeVideo); err != nil {
 		return err
 	}
+	req.BackendHeaders = nextStepHeaders(req.BackendHeaders, imageHeaders)
 	final, err := w.ensureAnimeVideo(ctx, task, req, spec, videoScene, imageURL)
 	if err != nil {
 		w.handleTaskError(parent, ctx, id, err)
@@ -258,73 +259,76 @@ func (w *Worker) runTask(parent context.Context, id int64) error {
 	return w.markTaskSuccess(id, final)
 }
 
-func (w *Worker) ensureAnimeImage(ctx context.Context, task *WorkflowTask, req AnimeVideoRequest, spec backendWorkflowSpec) (string, error) {
+func (w *Worker) ensureAnimeImage(ctx context.Context, task *WorkflowTask, req AnimeVideoRequest, spec backendWorkflowSpec) (string, http.Header, error) {
 	step, err := w.store.GetStep(ctx, task.ID, 1)
 	if err != nil {
 		if !isNotFound(err) {
 			err = persistenceError("load image workflow step", err)
 		}
-		return "", err
+		return "", nil, err
 	}
 	var result map[string]any
 	if step.Status == StatusSuccess && len(step.ResultPayload) > 0 {
 		_ = json.Unmarshal(step.ResultPayload, &result)
 		if imageURL := extractURL(result); imageURL != "" {
-			return imageURL, nil
+			return imageURL, step.responseHeaders, nil
 		}
 	}
 
 	form := buildBackendImageForm(req, spec)
 	rawReq, _ := json.Marshal(form)
 	if err := w.store.UpdateStepStart(ctx, task.ID, 1, rawReq); err != nil {
-		return "", persistenceError("persist image workflow step start", err)
+		return "", nil, persistenceError("persist image workflow step start", err)
 	}
 
 	backendID := step.BackendTaskID
 	if backendID == "" && step.Status == StatusRunning {
 		rawResp, resp, visibility := w.waitForBackendSubmissionVisibility(ctx, form, req.APIKey, req.BackendHeaders)
 		if visibility == submissionFound {
+			step.responseHeaders = rawResp.headers
 			backendID = backendTaskID(resp)
 			if err := w.updateStepAccepted(task.ID, 1, backendID, rawResp); err != nil {
-				return "", err
+				return "", nil, err
 			}
 		} else if visibility == submissionIndeterminate {
 			err := uncertainBackendSubmissionError(form["task_id"])
-			_ = w.store.UpdateStepPollError(ctx, task.ID, 1, err.Error(), rawResp)
-			return "", err
+			_ = w.store.UpdateStepPollError(ctx, task.ID, 1, err.Error(), rawResp.body)
+			return "", nil, err
 		}
 	}
 	if backendID == "" {
 		rawResp, resp, err := w.postBackendForm(ctx, task.ID, 1, spec.ImagePath, form, req.APIKey, req.BackendHeaders)
 		if err != nil {
 			if !errors.Is(err, errBackendSubmissionUncertain) {
-				err = w.failStep(1, err, rawResp)
+				err = w.failStep(1, err, rawResp.body)
 			}
-			return "", err
+			return "", nil, err
 		}
+		step.responseHeaders = rawResp.headers
 		backendID = backendTaskID(resp)
 		if backendID == "" {
 			err := errors.New("backend image step did not return uuid/task_id")
-			return "", w.failStep(1, err, rawResp)
+			return "", nil, w.failStep(1, err, rawResp.body)
 		}
 		if err := w.updateStepAccepted(task.ID, 1, backendID, rawResp); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 
 	rawResult, result, err := w.waitBackendTask(ctx, task.ID, 1, backendID, req.APIKey, req.BackendHeaders)
 	if err != nil {
-		return "", w.failStep(1, err, rawResult)
+		return "", nil, w.failStep(1, err, rawResult.body)
 	}
 	imageURL := extractURL(result)
 	if imageURL == "" {
 		err := fmt.Errorf("image step completed but no output URL was found in backend task %s", backendID)
-		return "", w.failStep(1, err, rawResult)
+		return "", nil, w.failStep(1, err, rawResult.body)
 	}
+	rawResult.headers = mergeBackendHeaders(rawResult.headers, step.responseHeaders)
 	if err := w.markStepSuccess(task.ID, 1, rawResult); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return imageURL, nil
+	return imageURL, rawResult.headers, nil
 }
 
 func buildBackendImageForm(req AnimeVideoRequest, spec backendWorkflowSpec) map[string]string {
@@ -480,16 +484,16 @@ func (w *Worker) markTaskSuccess(id int64, result json.RawMessage) error {
 	return w.store.MarkTaskSuccess(ctx, id, result)
 }
 
-func (w *Worker) updateStepAccepted(taskID int64, index int, backendTaskID string, response json.RawMessage) error {
+func (w *Worker) updateStepAccepted(taskID int64, index int, backendTaskID string, response backendResponse) error {
 	ctx, cancel := w.persistenceContext()
 	defer cancel()
-	return persistenceError("persist accepted backend workflow step", w.store.UpdateStepAccepted(ctx, taskID, index, backendTaskID, response))
+	return persistenceError("persist accepted backend workflow step", w.store.UpdateStepAccepted(ctx, taskID, index, backendTaskID, response.body, response.headers))
 }
 
-func (w *Worker) markStepSuccess(taskID int64, index int, result json.RawMessage) error {
+func (w *Worker) markStepSuccess(taskID int64, index int, result backendResponse) error {
 	ctx, cancel := w.persistenceContext()
 	defer cancel()
-	return persistenceError("persist successful backend workflow step", w.store.MarkStepSuccess(ctx, taskID, index, result))
+	return persistenceError("persist successful backend workflow step", w.store.MarkStepSuccess(ctx, taskID, index, result.body, result.headers))
 }
 
 func (w *Worker) failStep(index int, cause error, result json.RawMessage) error {
@@ -523,7 +527,7 @@ func (w *Worker) ensureAnimeVideo(ctx context.Context, task *WorkflowTask, req A
 			}
 		} else if visibility == submissionIndeterminate {
 			err := uncertainBackendSubmissionError(form["task_id"])
-			_ = w.store.UpdateStepPollError(ctx, task.ID, 2, err.Error(), rawResp)
+			_ = w.store.UpdateStepPollError(ctx, task.ID, 2, err.Error(), rawResp.body)
 			return nil, err
 		}
 	}
@@ -531,14 +535,14 @@ func (w *Worker) ensureAnimeVideo(ctx context.Context, task *WorkflowTask, req A
 		rawResp, resp, err := w.postBackendForm(ctx, task.ID, 2, spec.VideoPath, form, req.APIKey, req.BackendHeaders)
 		if err != nil {
 			if !errors.Is(err, errBackendSubmissionUncertain) {
-				err = w.failStep(2, err, rawResp)
+				err = w.failStep(2, err, rawResp.body)
 			}
 			return nil, err
 		}
 		backendID = backendTaskID(resp)
 		if backendID == "" {
 			err := errors.New("backend video step did not return uuid/task_id")
-			return nil, w.failStep(2, err, rawResp)
+			return nil, w.failStep(2, err, rawResp.body)
 		}
 		if err := w.updateStepAccepted(task.ID, 2, backendID, rawResp); err != nil {
 			return nil, err
@@ -547,20 +551,20 @@ func (w *Worker) ensureAnimeVideo(ctx context.Context, task *WorkflowTask, req A
 
 	rawResult, _, err := w.waitBackendTask(ctx, task.ID, 2, backendID, req.APIKey, req.BackendHeaders)
 	if err != nil {
-		return nil, w.failStep(2, err, rawResult)
+		return nil, w.failStep(2, err, rawResult.body)
 	}
 	if err := w.markStepSuccess(task.ID, 2, rawResult); err != nil {
 		return nil, err
 	}
-	return rawResult, nil
+	return rawResult.body, nil
 }
 
-func (w *Worker) postBackendForm(ctx context.Context, workflowTaskID int64, stepIndex int, path string, form map[string]string, apiKey string, headers http.Header) (json.RawMessage, map[string]any, error) {
+func (w *Worker) postBackendForm(ctx context.Context, workflowTaskID int64, stepIndex int, path string, form map[string]string, apiKey string, headers http.Header) (backendResponse, map[string]any, error) {
 	attempts := w.cfg.MaxSubmitRetries + 1
 	if attempts < 1 {
 		attempts = 1
 	}
-	var lastRaw json.RawMessage
+	var lastRaw backendResponse
 	var lastResp map[string]any
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
@@ -576,7 +580,7 @@ func (w *Worker) postBackendForm(ctx context.Context, workflowTaskID int64, step
 		}
 
 		if isAmbiguousSubmitError(err) {
-			_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, fmt.Sprintf("backend submission returned an ambiguous response; checking task_id visibility: %s", err.Error()), raw)
+			_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, fmt.Sprintf("backend submission returned an ambiguous response; checking task_id visibility: %s", err.Error()), raw.body)
 			acceptedRaw, acceptedResp, visibility := w.waitForBackendSubmissionVisibility(ctx, form, apiKey, headers)
 			switch visibility {
 			case submissionFound:
@@ -587,7 +591,7 @@ func (w *Worker) postBackendForm(ctx context.Context, workflowTaskID int64, step
 				if attempt == attempts {
 					return lastRaw, lastResp, lastErr
 				}
-				_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, fmt.Sprintf("backend submission was not visible after the recovery window; retrying submit %d/%d: %s", attempt, attempts-1, err.Error()), raw)
+				_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, fmt.Sprintf("backend submission was not visible after the recovery window; retrying submit %d/%d: %s", attempt, attempts-1, err.Error()), raw.body)
 				continue
 			}
 		}
@@ -596,7 +600,7 @@ func (w *Worker) postBackendForm(ctx context.Context, workflowTaskID int64, step
 			return lastRaw, lastResp, lastErr
 		}
 		delay := submitRetryDelay(attempt)
-		_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, fmt.Sprintf("submit backend step failed, retry %d/%d after %s: %s", attempt, attempts-1, delay, err.Error()), raw)
+		_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, fmt.Sprintf("submit backend step failed, retry %d/%d after %s: %s", attempt, attempts-1, delay, err.Error()), raw.body)
 		select {
 		case <-ctx.Done():
 			return lastRaw, lastResp, ctx.Err()
@@ -606,10 +610,10 @@ func (w *Worker) postBackendForm(ctx context.Context, workflowTaskID int64, step
 	return lastRaw, lastResp, lastErr
 }
 
-func (w *Worker) waitForBackendSubmissionVisibility(ctx context.Context, form map[string]string, apiKey string, headers http.Header) (json.RawMessage, map[string]any, submissionVisibility) {
+func (w *Worker) waitForBackendSubmissionVisibility(ctx context.Context, form map[string]string, apiKey string, headers http.Header) (backendResponse, map[string]any, submissionVisibility) {
 	taskID := strings.TrimSpace(form["task_id"])
 	if taskID == "" {
-		return nil, nil, submissionIndeterminate
+		return backendResponse{}, nil, submissionIndeterminate
 	}
 
 	firstRaw, firstResp, firstVisibility := w.lookupBackendSubmission(ctx, taskID, apiKey, headers)
@@ -638,7 +642,7 @@ func (w *Worker) waitForBackendSubmissionVisibility(ctx context.Context, form ma
 	return finalRaw, finalResp, submissionIndeterminate
 }
 
-func (w *Worker) lookupBackendSubmission(ctx context.Context, taskID string, apiKey string, headers http.Header) (json.RawMessage, map[string]any, submissionVisibility) {
+func (w *Worker) lookupBackendSubmission(ctx context.Context, taskID string, apiKey string, headers http.Header) (backendResponse, map[string]any, submissionVisibility) {
 	raw, resp, err := w.backend.GetTask(ctx, taskID, apiKey, headers)
 	if err == nil {
 		if backendTaskID(resp) != "" {
@@ -689,8 +693,8 @@ func submitRetryDelay(attempt int) time.Duration {
 	return delay
 }
 
-func (w *Worker) waitBackendTask(ctx context.Context, workflowTaskID int64, stepIndex int, backendTaskID string, apiKey string, headers http.Header) (json.RawMessage, map[string]any, error) {
-	var lastRaw json.RawMessage
+func (w *Worker) waitBackendTask(ctx context.Context, workflowTaskID int64, stepIndex int, backendTaskID string, apiKey string, headers http.Header) (backendResponse, map[string]any, error) {
+	var lastRaw backendResponse
 	consecutiveErrors := 0
 	taskNotFoundErrors := 0
 	for {
@@ -699,7 +703,7 @@ func (w *Worker) waitBackendTask(ctx context.Context, workflowTaskID int64, step
 			lastRaw = raw
 			if isBackendHTTPStatus(err, http.StatusNotFound) {
 				taskNotFoundErrors++
-				_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, fmt.Sprintf("backend task not visible yet (%d/%d): %s", taskNotFoundErrors, w.cfg.MaxTaskNotFound, err.Error()), raw)
+				_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, fmt.Sprintf("backend task not visible yet (%d/%d): %s", taskNotFoundErrors, w.cfg.MaxTaskNotFound, err.Error()), raw.body)
 				if taskNotFoundErrors >= w.cfg.MaxTaskNotFound {
 					return lastRaw, nil, fmt.Errorf("backend task %s not found after %d queries: %w", backendTaskID, taskNotFoundErrors, err)
 				}
@@ -711,7 +715,7 @@ func (w *Worker) waitBackendTask(ctx context.Context, workflowTaskID int64, step
 				}
 			}
 			consecutiveErrors++
-			_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, "poll backend task failed: "+err.Error(), raw)
+			_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, "poll backend task failed: "+err.Error(), raw.body)
 			if consecutiveErrors >= w.cfg.MaxPollErrors {
 				return lastRaw, nil, fmt.Errorf("backend task %s query failed %d times: %w", backendTaskID, consecutiveErrors, err)
 			}
@@ -728,7 +732,7 @@ func (w *Worker) waitBackendTask(ctx context.Context, workflowTaskID int64, step
 		if !valid {
 			consecutiveErrors++
 			message := fmt.Sprintf("backend task %s returned a missing or unknown status (%d/%d)", backendTaskID, consecutiveErrors, w.cfg.MaxPollErrors)
-			_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, message, raw)
+			_ = w.store.UpdateStepPollError(ctx, workflowTaskID, stepIndex, message, raw.body)
 			if consecutiveErrors >= w.cfg.MaxPollErrors {
 				return lastRaw, result, errors.New(message)
 			}
@@ -755,7 +759,7 @@ func (w *Worker) waitBackendTask(ctx context.Context, workflowTaskID int64, step
 	}
 }
 
-func (w *Worker) finalBackendCheck(backendTaskID string, apiKey string, headers http.Header, lastRaw json.RawMessage, lastResult map[string]any, cause error) (json.RawMessage, map[string]any, error) {
+func (w *Worker) finalBackendCheck(backendTaskID string, apiKey string, headers http.Header, lastRaw backendResponse, lastResult map[string]any, cause error) (backendResponse, map[string]any, error) {
 	if errors.Is(cause, context.Canceled) {
 		return lastRaw, lastResult, fmt.Errorf("stopped waiting for backend task %s: %w", backendTaskID, cause)
 	}

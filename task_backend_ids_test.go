@@ -47,7 +47,7 @@ func TestPublicTaskBackendIDs(t *testing.T) {
 		{"step_name":"anime_video","task_id":null,"uuid":null}
 	]`)
 
-	if err := store.UpdateStepAccepted(ctx, task.ID, 1, "image-uuid", json.RawMessage(`{"uuid":"image-uuid"}`)); err != nil {
+	if err := store.UpdateStepAccepted(ctx, task.ID, 1, "image-uuid", json.RawMessage(`{"uuid":"image-uuid"}`), nil); err != nil {
 		t.Fatalf("accept image step: %v", err)
 	}
 	assertResponse(`[
@@ -55,13 +55,13 @@ func TestPublicTaskBackendIDs(t *testing.T) {
 		{"step_name":"anime_video","task_id":null,"uuid":null}
 	]`)
 
-	if err := store.MarkStepSuccess(ctx, task.ID, 1, json.RawMessage(`{"task_id":"image-id","uuid":"other-image-uuid","status":2}`)); err != nil {
+	if err := store.MarkStepSuccess(ctx, task.ID, 1, json.RawMessage(`{"task_id":"image-id","uuid":"other-image-uuid","status":2}`), nil); err != nil {
 		t.Fatalf("complete image step: %v", err)
 	}
-	if err := store.UpdateStepAccepted(ctx, task.ID, 2, "video-id", json.RawMessage(`{"task_id":"video-id","extra":"private-value"}`)); err != nil {
+	if err := store.UpdateStepAccepted(ctx, task.ID, 2, "video-id", json.RawMessage(`{"task_id":"video-id","extra":"private-value"}`), nil); err != nil {
 		t.Fatalf("accept video step: %v", err)
 	}
-	if err := store.MarkStepSuccess(ctx, task.ID, 2, json.RawMessage(`{"task_id":"other-video-id","uuid":"video-uuid","status":2}`)); err != nil {
+	if err := store.MarkStepSuccess(ctx, task.ID, 2, json.RawMessage(`{"task_id":"other-video-id","uuid":"video-uuid","status":2}`), nil); err != nil {
 		t.Fatalf("complete video step: %v", err)
 	}
 	assertResponse(`[

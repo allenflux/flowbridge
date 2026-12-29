@@ -142,24 +142,34 @@ The backend chooses v1 when Secret Key is absent or blank, and handles v2
 validation and fallback itself. FlowBridge forwards both Secret Key aliases;
 the backend gives `X-SECRET-KEY` priority over `SECRETKEY`.
 
-FlowBridge automatically forwards application headers, including `Authorization`,
-cookies, and future custom headers, with their multiple values intact. It stores
-these headers with the workflow in SQLite and reuses them for both steps,
-task polling, retries, submission verification, and recovery after a restart.
-Callers must supply them as HTTP headers; a JSON `backend_headers` field cannot
-override the incoming headers. Existing body/form API keys retain precedence
-over `Apikey`, followed by `X-API-KEY`; the selected key is sent in both API Key
-headers for compatibility.
+FlowBridge copies the incoming HTTP request headers without a name filter.
+It preserves empty and repeated values, including headers named by `Connection`.
+The same headers accompany both submissions, polling, retries and submission
+verification. A JSON `backend_headers` field cannot override HTTP headers.
 
-Hop-by-hop headers (including names listed in `Connection`) and headers describing
-the original body are excluded. FlowBridge sets its own `Host`, `Content-Type`,
-`Content-Length`, `Accept`, and `User-Agent` and lets its HTTP client manage
-compression. Backend redirects must stay on the same scheme, host, and port so
-custom credentials cannot be forwarded to another origin. New application
-headers need no FlowBridge code change; changes to request bodies or to the
-workflow itself may still require an update. Stored header credentials receive
-the same database access protection as the existing API key and are omitted
-from public task responses and workflow step request displays.
+The video step also carries HTTP headers returned when the backend accepted
+the image task and when the image task reached `status: 2`. For each name, the
+caller’s complete value list takes priority, followed by the successful result
+and then the acceptance response. For example, an `X-Trace` supplied by the
+caller stays unchanged, and a new `X-Job-Token` from the image result goes to
+the video endpoint and its task queries. The image response's `Content-Type`,
+`Content-Length` and `Content-Encoding` describe only that response body.
+
+FlowBridge fills in missing `Accept`, `User-Agent` and API key headers. The
+body or form key, then `Apikey`, then `X-API-KEY` determine the key used for
+validation, missing aliases and the task query parameter. Each step encodes
+its fields as JSON, multipart or URL-encoded form data to match the caller's
+`Content-Type`. URL-encoded form data is the default.
+
+Go's HTTP client handles header casing, the configured backend host and
+message framing, including the actual body length. Requests with
+connection-specific headers use HTTP/1.1. Backend redirects must stay on the
+same scheme, host and port.
+
+FlowBridge stores the original headers and first-step response headers in
+SQLite for recovery after a restart. Protect this database like the API key.
+FlowBridge keeps these headers out of public task responses, admin displays
+and completion callbacks.
 
 ### Workflow completion callback
 

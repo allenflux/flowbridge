@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,6 +18,40 @@ var errBackendSubmitOutcomeUnknown = errors.New("backend submit outcome is unkno
 type BackendClient struct {
 	baseURL string
 	client  *http.Client
+}
+
+// HTTP/2 rejects or drops connection-specific headers. Use HTTP/1.1 for
+// those requests and keep normal protocol negotiation for everything else.
+type backendTransport struct {
+	standard *http.Transport
+	http1    *http.Transport
+}
+
+func newBackendTransport(standard *http.Transport) *backendTransport {
+	http1 := standard.Clone()
+	http1.Protocols = new(http.Protocols)
+	http1.Protocols.SetHTTP1(true)
+	// Clone can inherit "h2" in the TLS handshake's protocol list.
+	if http1.TLSClientConfig != nil {
+		http1.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
+	return &backendTransport{standard: standard, http1: http1}
+}
+
+func (t *backendTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == "https" {
+		for _, key := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Transfer-Encoding", "Upgrade", "Te"} {
+			if _, present := req.Header[key]; present {
+				return t.http1.RoundTrip(req)
+			}
+		}
+	}
+	return t.standard.RoundTrip(req)
+}
+
+func (t *backendTransport) CloseIdleConnections() {
+	t.standard.CloseIdleConnections()
+	t.http1.CloseIdleConnections()
 }
 
 type BackendHTTPError struct {
@@ -45,7 +81,7 @@ func NewBackendClient(cfg Config) *BackendClient {
 		baseURL: cfg.BackendBaseURL,
 		client: &http.Client{
 			Timeout:   cfg.HTTPTimeout,
-			Transport: transport,
+			Transport: newBackendTransport(transport),
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return errors.New("stopped after 10 redirects")
@@ -65,51 +101,56 @@ func (c *BackendClient) CloseIdleConnections() {
 	c.client.CloseIdleConnections()
 }
 
-func (c *BackendClient) PostForm(ctx context.Context, path string, form map[string]string, apiKey string, headers http.Header) (json.RawMessage, map[string]any, error) {
-	values := url.Values{}
-	for key, value := range form {
-		values.Set(key, value)
+// Keep HTTP metadata separate from the raw JSON stored and shown as a step result.
+type backendResponse struct {
+	body    json.RawMessage
+	headers http.Header
+}
+
+func encodeBackendForm(form map[string]string, contentType string) ([]byte, error) {
+	mediaType, params, _ := mime.ParseMediaType(contentType)
+	switch mediaType {
+	case "application/json":
+		return json.Marshal(form)
+	case "multipart/form-data":
+		var buf bytes.Buffer
+		writer := multipart.NewWriter(&buf)
+		if err := writer.SetBoundary(params["boundary"]); err != nil {
+			return nil, err
+		}
+		for key, value := range form {
+			if err := writer.WriteField(key, value); err != nil {
+				return nil, err
+			}
+		}
+		if err := writer.Close(); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	default:
+		values := url.Values{}
+		for key, value := range form {
+			values.Set(key, value)
+		}
+		return []byte(values.Encode()), nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, strings.NewReader(values.Encode()))
+}
+
+func (c *BackendClient) PostForm(ctx context.Context, path string, form map[string]string, apiKey string, headers http.Header) (backendResponse, map[string]any, error) {
+	body, err := encodeBackendForm(form, headers.Get("Content-Type"))
 	if err != nil {
-		return nil, nil, err
+		return backendResponse{}, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return backendResponse{}, nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	applyBackendHeaders(req, apiKey, headers)
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: sending backend %s: %w", errBackendSubmitOutcomeUnknown, path, err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			return json.RawMessage(raw), nil, &BackendHTTPError{
-				Operation:     "backend " + path,
-				StatusCode:    resp.StatusCode,
-				APIKeyPresent: strings.TrimSpace(apiKey) != "",
-				Body:          fmt.Sprintf("%s (response read error: %v)", raw, err),
-			}
-		}
-		return json.RawMessage(raw), nil, fmt.Errorf("%w: reading backend %s HTTP %d response: %w", errBackendSubmitOutcomeUnknown, path, resp.StatusCode, err)
-	}
-	if resp.StatusCode >= 400 {
-		return json.RawMessage(raw), nil, &BackendHTTPError{
-			Operation:     "backend " + path,
-			StatusCode:    resp.StatusCode,
-			APIKeyPresent: strings.TrimSpace(apiKey) != "",
-			Body:          string(raw),
-		}
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return json.RawMessage(raw), nil, fmt.Errorf("%w: backend %s returned invalid JSON: %w", errBackendSubmitOutcomeUnknown, path, err)
-	}
-	return json.RawMessage(raw), decoded, nil
+	return c.do(req, "backend "+path, apiKey)
 }
 
-func (c *BackendClient) GetTask(ctx context.Context, taskID string, apiKey string, headers http.Header) (json.RawMessage, map[string]any, error) {
+func (c *BackendClient) GetTask(ctx context.Context, taskID string, apiKey string, headers http.Header) (backendResponse, map[string]any, error) {
 	values := url.Values{}
 	values.Set("task_id", taskID)
 	if strings.TrimSpace(apiKey) != "" {
@@ -118,40 +159,51 @@ func (c *BackendClient) GetTask(ctx context.Context, taskID string, apiKey strin
 	u := c.baseURL + "/api/public/task?" + values.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, nil, err
+		return backendResponse{}, nil, err
 	}
 	applyBackendHeaders(req, apiKey, headers)
+	return c.do(req, "backend task query", apiKey)
+}
+
+func (c *BackendClient) do(req *http.Request, operation, apiKey string) (backendResponse, map[string]any, error) {
+	submitting := req.Method == http.MethodPost
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, nil, err
+		if submitting {
+			err = fmt.Errorf("%w: sending %s: %w", errBackendSubmitOutcomeUnknown, operation, err)
+		}
+		return backendResponse{}, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, nil, err
+	raw, err := readBackendBody(resp)
+	response := backendResponse{body: raw}
+	if err != nil && (!submitting || resp.StatusCode < 400 || resp.StatusCode >= 500) {
+		if submitting {
+			err = fmt.Errorf("%w: reading %s HTTP %d response: %w", errBackendSubmitOutcomeUnknown, operation, resp.StatusCode, err)
+		}
+		return response, nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return json.RawMessage(raw), nil, &BackendHTTPError{
-			Operation:     "backend task query",
+		message := string(raw)
+		if err != nil {
+			message = fmt.Sprintf("%s (response read error: %v)", raw, err)
+		}
+		return response, nil, &BackendHTTPError{
+			Operation:     operation,
 			StatusCode:    resp.StatusCode,
 			APIKeyPresent: strings.TrimSpace(apiKey) != "",
-			Body:          string(raw),
+			Body:          message,
 		}
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return json.RawMessage(raw), nil, err
+		if submitting {
+			err = fmt.Errorf("%w: %s returned invalid JSON: %w", errBackendSubmitOutcomeUnknown, operation, err)
+		}
+		return response, nil, err
 	}
-	return json.RawMessage(raw), decoded, nil
-}
-
-func applyAPIKey(req *http.Request, apiKey string) {
-	apiKey = strings.TrimSpace(apiKey)
-	if apiKey == "" {
-		return
-	}
-	req.Header.Set("Apikey", apiKey)
-	req.Header.Set("X-API-KEY", apiKey)
+	response.headers = resp.Header
+	return response, decoded, nil
 }
 
 func backendTaskID(resp map[string]any) string {

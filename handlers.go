@@ -566,7 +566,7 @@ func (s *Server) adminDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseAnimeVideoRequest(r *http.Request) (AnimeVideoRequest, error) {
-	headers := filterBackendHeaders(r.Header)
+	headers := r.Header.Clone()
 	contentType := r.Header.Get("Content-Type")
 	if strings.Contains(contentType, "application/json") {
 		var req AnimeVideoRequest

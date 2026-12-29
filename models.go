@@ -46,6 +46,7 @@ type WorkflowStepRecord struct {
 	BackendTaskID   string          `json:"backend_task_id,omitempty"`
 	RequestPayload  json.RawMessage `json:"request_payload,omitempty"`
 	ResponsePayload json.RawMessage `json:"response_payload,omitempty"`
+	responseHeaders http.Header
 	ResultPayload   json.RawMessage `json:"result_payload,omitempty"`
 	ErrorMessage    string          `json:"error_message,omitempty"`
 	StartedAt       *time.Time      `json:"started_at,omitempty"`

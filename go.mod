@@ -1,10 +1,10 @@
 module flowbridge
 
-go 1.24.0
+go 1.25
 
 require (
 	github.com/andybalholm/brotli v1.2.0
-	github.com/klauspost/compress v1.18.0
+	github.com/klauspost/compress v1.20.2
 	modernc.org/sqlite v1.44.3
 )
 
